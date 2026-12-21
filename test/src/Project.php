@@ -15,6 +15,11 @@ final class Project
 	const FRAMEWORK = 'test/app';
 
 	/**
+	 * @var string
+	 */
+	public $name = self::FRAMEWORK;
+
+	/**
 	 * Composer's combined output from the last run, with line wrapping removed
 	 *
 	 * @var string
@@ -25,6 +30,11 @@ final class Project
 	 * @var array<string, string>
 	 */
 	private $require = ['imarc/opus' => '*'];
+
+	/**
+	 * @var array<string, string>
+	 */
+	private $requireDev = [];
 
 	/**
 	 * @var string
@@ -48,8 +58,9 @@ final class Project
 	 * @param array<string, string> $map The Opus source to destination map
 	 * @param array<string, string> $links Symlink targets keyed by path
 	 * @param array<string, mixed> $config Additional composer.json keys
+	 * @param bool $dev Whether to require it for development only
 	 */
-	public function package(string $name, string $version, array $files, array $map, array $links = [], array $config = []): void
+	public function package(string $name, string $version, array $files, array $map, array $links = [], array $config = [], bool $dev = FALSE): void
 	{
 		$path = $this->packagePath($name);
 
@@ -72,7 +83,11 @@ final class Project
 			'extra'   => ['opus' => [self::FRAMEWORK => $map]]
 		]));
 
-		$this->require['test/' . $name] = '*';
+		if ($dev) {
+			$this->requireDev['test/' . $name] = '*';
+		} else {
+			$this->require['test/' . $name] = '*';
+		}
 	}
 
 
@@ -106,10 +121,11 @@ final class Project
 		};
 
 		$this->write('composer.json', json_encode([
-			'name'              => self::FRAMEWORK,
+			'name'              => $this->name,
 			'version'           => '1.0.0',
 			'minimum-stability' => 'dev',
 			'require'           => $this->require,
+			'require-dev'       => (object) $this->requireDev,
 			'extra'             => ['opus' => ['enabled' => TRUE]],
 			'config'            => ['allow-plugins' => ['imarc/opus' => TRUE]],
 			'repositories'      => [
@@ -131,7 +147,7 @@ final class Project
 			[$input === NULL ? ['pipe', 'r'] : ['pty'], ['file', $this->root . '/output', 'w'], ['redirect', 1]],
 			$pipes,
 			$this->root . '/site',
-			$env + ['OPUS_DISABLED' => '', 'COMPOSER_HOME' => $this->root . '/home'] + getenv()
+			$env + ['OPUS_DISABLED' => '', 'OPUS_CONFLICTS' => '', 'COMPOSER_HOME' => $this->root . '/home'] + getenv()
 		);
 
 		if (!$process) {
@@ -181,6 +197,23 @@ final class Project
 	public function map(): array
 	{
 		return json_decode($this->read('opus.map') ?? '[]', TRUE);
+	}
+
+
+	/**
+	 * Decode the JSON in the output of the last run
+	 *
+	 * @return array<string, array<mixed>>
+	 */
+	public function json(): array
+	{
+		return json_decode(substr($this->output, (int) strpos($this->output, '{ "')), TRUE) ?? [];
+	}
+
+
+	public function deleteVendor(): void
+	{
+		$this->delete($this->path('vendor'));
 	}
 
 

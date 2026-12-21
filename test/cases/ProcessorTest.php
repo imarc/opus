@@ -92,7 +92,11 @@ final class ProcessorTest extends TestCase
 		$this->project->write('config/a', 'mine');
 		$this->update(['config/a' => 'a2'], $input);
 
-		$this->assertStringContainsString('conflicts were found', $this->project->output);
+		$this->assertSame($input !== NULL, str_contains($this->project->output, 'conflicts were found'));
+		$this->assertStringContainsString(
+			($expected == 'mine' ? 'Kept' : 'Overwrote') . ' customized files: - /config/a',
+			$this->project->output
+		);
 		$this->assertSame($expected, $this->project->read('config/a'));
 		$this->assertSame(md5('a2'), $this->project->map()['__CHECKSUMS__']['/config/a']);
 	}
@@ -109,6 +113,232 @@ final class ProcessorTest extends TestCase
 			'diff then keep' => ["d\nk\n", 'mine'],
 			'no interaction' => [NULL, 'a2']
 		];
+	}
+
+
+	/**
+	 * @dataProvider allAnswers
+	 */
+	public function testAnswerForAllConflicts(string $input, string $expected): void
+	{
+		$this->install(['config/a' => 'a1', 'config/b' => 'b1']);
+		$this->project->write('config/a', 'mine');
+		$this->project->write('config/b', 'mine');
+		$this->update(['config/a' => 'new', 'config/b' => 'new'], $input);
+
+		$this->assertSame($expected, $this->project->read('config/a'));
+		$this->assertSame($expected, $this->project->read('config/b'));
+	}
+
+
+	/**
+	 * @return array<string, array{string, string}>
+	 */
+	public function allAnswers(): array
+	{
+		return ['keep all' => ["ka\n", 'mine'], 'overwrite all' => ["oa\n", 'new']];
+	}
+
+
+	/**
+	 * @dataProvider removals
+	 */
+	public function testCustomizedFileNoLongerShipped(?string $input, string $policy, ?string $expected): void
+	{
+		$this->install(['config/a' => 'a1', 'config/b' => 'b1']);
+		$this->project->write('config/b', 'mine');
+		$this->project->package('a', '2.0', ['config/a' => 'a1'], ['config' => 'config']);
+		$this->composer(['update'], ['OPUS_CONFLICTS' => $policy], $input);
+
+		$this->assertSame($expected, $this->project->read('config/b'));
+		$this->assertArrayNotHasKey('/config/b', $this->project->map());
+		$this->assertStringContainsString(
+			($expected ? 'Kept customized' : 'Removed') . ' files: - /config/b',
+			$this->project->output
+		);
+	}
+
+
+	/**
+	 * @return array<string, array{?string, string, ?string}>
+	 */
+	public function removals(): array
+	{
+		return [
+			'no interaction'   => [NULL, '', 'mine'],
+			'default answer'   => ["\n", '', 'mine'],
+			'remove'           => ["r\n", '', NULL],
+			'keep policy'      => [NULL, 'keep', 'mine'],
+			'overwrite policy' => [NULL, 'overwrite', NULL]
+		];
+	}
+
+
+	/**
+	 * @dataProvider policies
+	 */
+	public function testConflictPolicy(string $policy, string $expected): void
+	{
+		$this->install(['config/a' => 'a1']);
+		$this->project->write('config/a', 'mine');
+		$this->project->package('a', '2.0', ['config/a' => 'a2'], ['config' => 'config']);
+		$this->composer(['update'], ['OPUS_CONFLICTS' => $policy]);
+
+		$this->assertSame($expected, $this->project->read('config/a'));
+	}
+
+
+	/**
+	 * @return array<string, array{string, string}>
+	 */
+	public function policies(): array
+	{
+		return ['keep' => ['keep', 'mine'], 'overwrite' => ['overwrite', 'a2']];
+	}
+
+
+	public function testFailPolicyChangesNothingAndCanBeResumed(): void
+	{
+		$this->install(['config/a' => 'a1', 'config/b' => 'b1']);
+		$this->project->write('config/a', 'mine');
+
+		$map = $this->project->read('opus.map');
+
+		$this->project->package('a', '2.0', ['config/a' => 'a2', 'config/b' => 'b2'], ['config' => 'config']);
+
+		$this->assertNotSame(0, $this->project->composer(['update'], ['OPUS_CONFLICTS' => 'fail']));
+		$this->assertStringContainsString('- /config/a', $this->project->output);
+		$this->assertSame('b1', $this->project->read('config/b'));
+		$this->assertSame($map, $this->project->read('opus.map'));
+
+		$this->composer(['install'], ['OPUS_CONFLICTS' => 'keep']);
+
+		$this->assertSame('mine', $this->project->read('config/a'));
+		$this->assertSame('b2', $this->project->read('config/b'));
+	}
+
+
+	public function testInvalidPolicyStopsComposer(): void
+	{
+		$this->install(['config/a' => 'a1']);
+
+		$this->assertNotSame(0, $this->project->composer(['install'], ['OPUS_CONFLICTS' => 'ours']));
+		$this->assertStringContainsString('Invalid OPUS_CONFLICTS', $this->project->output);
+	}
+
+
+	public function testDependentPackageWinsSharedFile(): void
+	{
+		$app = function (string $version, array $files): void {
+			$this->project->package('main', $version, $files, ['config' => 'config'], [], ['require' => ['test/a' => '*']]);
+		};
+
+		$app('1.0', ['config/a' => 'app1', 'config/x' => 'x']);
+		$this->install(['config/a' => 'a1']);
+		$this->assertSame('app1', $this->project->read('config/a'));
+		$this->assertSame(['test/a', 'test/main'], $this->project->map()['/config/a']);
+
+		$this->update(['config/a' => 'a2']);
+		$this->assertSame('app1', $this->project->read('config/a'));
+
+		$app('2.0', ['config/a' => 'app2', 'config/x' => 'x']);
+		$this->composer(['update']);
+		$this->assertSame('app2', $this->project->read('config/a'));
+
+		$app('3.0', ['config/x' => 'x']);
+		$this->composer(['update']);
+		$this->assertSame('a2', $this->project->read('config/a'));
+		$this->assertSame(['test/a'], $this->project->map()['/config/a']);
+	}
+
+
+	public function testUnrelatedPackagesKeepCurrentFile(): void
+	{
+		$this->project->package('b', '1.0', ['config/a' => 'b1'], ['config' => 'config']);
+		$this->composer(['update']);
+		$this->install(['config/a' => 'a1']);
+
+		$this->assertSame('b1', $this->project->read('config/a'));
+
+		$this->update(['config/a' => 'a2']);
+		$this->assertSame('b1', $this->project->read('config/a'));
+
+		$this->project->package('b', '2.0', ['config/a' => 'b2'], ['config' => 'config']);
+		$this->composer(['update']);
+		$this->assertSame('b2', $this->project->read('config/a'));
+		$this->assertStringContainsString('Unrelated packages ship different versions of /config/a', $this->project->output);
+	}
+
+
+	public function testRemovesFilesOfPackageRemovedWithoutVendor(): void
+	{
+		$this->project->package('b', '1.0', ['config/b' => 'b1'], ['config' => 'config']);
+		$this->install(['config/a' => 'a1']);
+		$this->project->remove('b');
+		$this->project->deleteVendor();
+		$this->composer(['update']);
+
+		$this->assertNull($this->project->read('config/b'));
+		$this->assertArrayNotHasKey('/config/b', $this->project->map());
+	}
+
+
+	public function testKeepsFilesOfDevelopmentPackages(): void
+	{
+		$this->project->package('b', '1.0', ['config/b' => 'b1'], ['config' => 'config'], [], [], TRUE);
+		$this->install(['config/a' => 'a1']);
+
+		$map = $this->project->read('opus.map');
+
+		$this->composer(['install', '--no-dev']);
+
+		$this->assertDirectoryDoesNotExist($this->project->path('vendor/test/b'));
+		$this->assertSame('b1', $this->project->read('config/b'));
+		$this->assertSame($map, $this->project->read('opus.map'));
+	}
+
+
+	public function testDeletedFileIsOnlyRestoredWithItsPackage(): void
+	{
+		$this->install(['config/a' => 'a1', 'config/b' => 'b1']);
+		unlink($this->project->path('config/a'));
+
+		$this->composer(['install']);
+		$this->assertNull($this->project->read('config/a'));
+
+		$this->project->deleteVendor();
+		$this->composer(['install']);
+		$this->assertSame('a1', $this->project->read('config/a'));
+	}
+
+
+	public function testInstallAppliesUpdateMadeWhileDisabled(): void
+	{
+		$this->install(['config/a' => 'a1']);
+		$this->project->package('a', '2.0', ['config/a' => 'a2'], ['config' => 'config']);
+		$this->composer(['update'], ['OPUS_DISABLED' => '1']);
+		$this->assertSame('a1', $this->project->read('config/a'));
+
+		$this->composer(['dump-autoload']);
+		$this->assertSame('a1', $this->project->read('config/a'));
+
+		$this->composer(['install']);
+		$this->assertSame('a2', $this->project->read('config/a'));
+	}
+
+
+	public function testRenamedProjectKeepsFiles(): void
+	{
+		$this->install(['config/a' => 'a1']);
+
+		$map = $this->project->read('opus.map');
+
+		$this->project->name = 'test/renamed';
+
+		$this->assertNotSame(0, $this->project->composer(['update']));
+		$this->assertStringContainsString('No installed package supports the framework "test/renamed"', $this->project->output);
+		$this->assertSame('a1', $this->project->read('config/a'));
+		$this->assertSame($map, $this->project->read('opus.map'));
 	}
 
 
