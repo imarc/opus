@@ -157,10 +157,8 @@ class Processor implements PluginInterface, EventSubscriberInterface
 			$this->enabled = FALSE;
 		 }
 
-		if (file_exists($this->mapFile)) {
-			$this->map = json_decode(file_get_contents($this->mapFile) ?: '[]', TRUE);
-		} else {
-			$this->map = [];
+		if ($this->enabled) {
+			$this->load();
 		}
 	 }
 
@@ -206,6 +204,7 @@ class Processor implements PluginInterface, EventSubscriberInterface
 
 		$this->copy($package, $result);
 		$this->graph($result);
+		$this->save();
 	}
 
 
@@ -225,6 +224,7 @@ class Processor implements PluginInterface, EventSubscriberInterface
 		}
 
 		$this->release([$package->getName()]);
+		$this->save();
 	}
 
 
@@ -255,14 +255,23 @@ class Processor implements PluginInterface, EventSubscriberInterface
 			$this->copy($new_package, $result);
 			$this->graph($result);
 		}
+
+		$this->save();
 	}
 
 
 	/**
-	 * Write the map to the map file post cleanup
+	 * Remove files and directories no package owns anymore, then write the map
+	 *
+	 * This waits until every package operation has run, so that a package can take over the files
+	 * of one that was removed in the same run.
 	 */
 	public function write(Event $event): void
 	{
+		if (!$this->enabled) {
+			return;
+		}
+
 		krsort($this->map);
 
 		foreach ($this->map as $path => $packages) {
@@ -271,11 +280,6 @@ class Processor implements PluginInterface, EventSubscriberInterface
 			}
 
 			if (count($packages)) {
-				//
-				// Sort Our Package Names
-				//
-
-				sort($this->map[$path]);
 				continue;
 			}
 
@@ -355,18 +359,7 @@ class Processor implements PluginInterface, EventSubscriberInterface
 			unset($this->map['__CHECKSUMS__'][$path]);
 		}
 
-		//
-		// Sort our paths
-		//
-
-		if (isset($this->map['__CHECKSUMS__'])) {
-			ksort($this->map['__CHECKSUMS__']);
-		}
-
-		ksort($this->map);
-
-
-		file_put_contents($this->mapFile, json_encode($this->map));
+		$this->save();
 	}
 
 
@@ -795,6 +788,25 @@ class Processor implements PluginInterface, EventSubscriberInterface
 
 
 	/**
+	 * Load the map from the map file
+	 */
+	private function load(): void
+	{
+		if (!file_exists($this->mapFile)) {
+			return;
+		}
+
+		$map = json_decode(file_get_contents($this->mapFile) ?: '', TRUE);
+
+		if (!is_array($map)) {
+			throw new RuntimeException(sprintf('Broken map file at %s', $this->mapFile));
+		}
+
+		$this->map = $map;
+	}
+
+
+	/**
 	 * Left trim all directory separators
 	 */
 	private function ltrim(string $path): string
@@ -824,6 +836,34 @@ class Processor implements PluginInterface, EventSubscriberInterface
 	private function rtrim(string $path): string
 	{
 		return rtrim($path, '/\\' . DIRECTORY_SEPARATOR);
+	}
+
+
+	/**
+	 * Sort the map and save it to the map file
+	 *
+	 * Runs after every package operation, so the map still matches the files on disk if Composer
+	 * stops before write().
+	 */
+	private function save(): void
+	{
+		if (!$this->map && !file_exists($this->mapFile)) {
+			return;
+		}
+
+		foreach ($this->map as $path => $packages) {
+			if ($path == '__CHECKSUMS__') {
+				ksort($this->map[$path]);
+			} else {
+				sort($this->map[$path]);
+			}
+		}
+
+		ksort($this->map);
+
+		if (file_put_contents($this->mapFile, json_encode($this->map)) === FALSE) {
+			throw new RuntimeException(sprintf('Cannot write map file at %s', $this->mapFile));
+		}
 	}
 
 
