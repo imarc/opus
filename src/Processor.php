@@ -563,12 +563,11 @@ class Processor implements PluginInterface, EventSubscriberInterface
 			foreach ($map[$name] as $a => $b) {
 				$a_path = $this->trim($a);
 				$b_path = $this->ltrim($b);
-				$result = array_replace_recursive(
-					$this->copyFiles(
-						$root . DIRECTORY_SEPARATOR . $a_path,
-						getcwd() . DIRECTORY_SEPARATOR . $b_path,
-						$name
-					),
+
+				$this->copyFiles(
+					$root . DIRECTORY_SEPARATOR . $a_path,
+					getcwd() . DIRECTORY_SEPARATOR . $b_path,
+					$name,
 					$result
 				);
 			}
@@ -576,17 +575,17 @@ class Processor implements PluginInterface, EventSubscriberInterface
 	}
 
 	/**
-	 *  Actually copy files over
+	 * Actually copy files over
 	 *
-	 * @return array<string, array<string>>
+	 * Conflicts are keyed by destination, because symlinks can give several destinations the same
+	 * source file.
+	 *
+	 * @param array<string, array<string>> $result
+	 * @param-out array<string, array<string>> $result
 	 */
-	private function copyFiles(string $src, string $dst, string $entry_name): array
+	private function copyFiles(string $src, string $dst, string $entry_name, array &$result): void
 	{
-		$src    = $this->rtrim(realpath($src) ?: '');
-		$result = [
-			'updates'   => [],
-			'conflicts' => [],
-		];
+		$src = $this->rtrim(realpath($src) ?: '');
 
 		if (!$src) {
 			throw new RuntimeException(sprintf(
@@ -630,11 +629,11 @@ class Processor implements PluginInterface, EventSubscriberInterface
 				$cur_checksum = md5(preg_replace('/\s/', '', file_get_contents($dst) ?: ''));
 
 				if ($new_checksum !== $cur_checksum) {
-					$result['conflicts'][$src] = $dst;
+					$result['conflicts'][$dst] = $src;
 				}
 			}
 
-			if (!isset($result['conflicts'][$src])) {
+			if (!isset($result['conflicts'][$dst])) {
 				copy($src, $dst);
 
 				$base_path = str_replace(DIRECTORY_SEPARATOR, '/', getcwd() ?: '');
@@ -661,12 +660,10 @@ class Processor implements PluginInterface, EventSubscriberInterface
 			$this->createDirectory($dst_dir, $entry_name);
 
 			foreach (glob($src . DIRECTORY_SEPARATOR . '{,.}*[!.]', GLOB_BRACE) ?: [] as $path) {
-				$result = array_replace_recursive(
-					$this->copyFiles(
-						realpath($path) ?: '',
-						$dst_dir . DIRECTORY_SEPARATOR . pathinfo($path, PATHINFO_BASENAME),
-						$entry_name
-					),
+				$this->copyFiles(
+					$path,
+					$dst_dir . DIRECTORY_SEPARATOR . pathinfo($path, PATHINFO_BASENAME),
+					$entry_name,
 					$result
 				);
 			}
@@ -676,8 +673,6 @@ class Processor implements PluginInterface, EventSubscriberInterface
 				'Cannot copy source "%s", not readable or not a normal file or directory', $src
 			));
 		}
-
-		return $result;
 	}
 
 
@@ -713,7 +708,7 @@ class Processor implements PluginInterface, EventSubscriberInterface
 			$checksums = [];
 		}
 
-		foreach ($result['conflicts'] ?? [] as $a => $b) {
+		foreach ($result['conflicts'] ?? [] as $b => $a) {
 			$base_path     = str_replace(DIRECTORY_SEPARATOR, '/', getcwd() ?: '');
 			$opus_path     = str_replace($base_path, '', $b);
 			$cur_checksum  = md5(@file_get_contents($b) ?: '');
