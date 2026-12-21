@@ -811,7 +811,7 @@ class Processor implements PluginInterface, EventSubscriberInterface
 	 */
 	private function ltrim(string $path): string
 	{
-		return rtrim($path, '/\\' . DIRECTORY_SEPARATOR);
+		return ltrim($path, '/\\' . DIRECTORY_SEPARATOR);
 	}
 
 
