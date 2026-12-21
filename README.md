@@ -39,6 +39,19 @@ to `true`:
 }
 ```
 
+## Upgrading to 2.1
+
+Update `imarc/opus` on its own, before you update or replace the packages it installs:
+
+```sh
+composer update imarc/opus --with-dependencies
+```
+
+If other packages change in the same run, 1.x may still handle part of it.
+
+Opus 2.0 left files behind when an update stopped shipping them.  The next update of such a package
+with 2.1 deletes those files.
+
 ## Specifying Installation Map in Packages
 
 Packages can support you framework by creating an installation map which is keyed by the project
@@ -232,6 +245,14 @@ or `low`:
 	}
 }
 ```
+
+When an update no longer ships a file, or a package is uninstalled, Opus deletes the copied file and
+its map entry unless another installed package also provides it.  It does this without checking for
+local edits, so commit your project before you update.  Opus waits until every package operation has
+finished, so a package that `replace`s another one takes over its files, including your changes.
+
+Set the `OPUS_DISABLED` environment variable to run Composer without Opus touching your project
+files or `opus.map`.
 
 #### Medium Integrity (Default)
 
