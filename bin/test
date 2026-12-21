@@ -1,3 +1,4 @@
 <?php
 
-passthru(sprintf('%s vendor/bin/phpunit --bootstrap vendor/autoload.php test/cases', PHP_BINARY));
+passthru(sprintf('%s vendor/bin/phpunit --bootstrap vendor/autoload.php test/cases', PHP_BINARY), $status);
+exit($status);
