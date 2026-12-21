@@ -550,10 +550,17 @@ class Processor implements PluginInterface, EventSubscriberInterface
 				$a_path = $this->trim($a);
 				$b_path = $this->ltrim($b);
 
+				if (in_array('..', explode('/', str_replace('\\', '/', $b_path)))) {
+					throw new RuntimeException(sprintf(
+						'Cannot install %s, destination "%s" is outside the project', $name, $b
+					));
+				}
+
 				$this->copyFiles(
 					$root . DIRECTORY_SEPARATOR . $a_path,
 					getcwd() . DIRECTORY_SEPARATOR . $b_path,
 					$name,
+					$root,
 					$result
 				);
 			}
@@ -566,16 +573,23 @@ class Processor implements PluginInterface, EventSubscriberInterface
 	 * Conflicts are keyed by destination, because symlinks can give several destinations the same
 	 * source file.
 	 *
+	 * @param string $root The install path of the package, which sources must resolve inside of
 	 * @param array<string, array<string>> $result
 	 * @param-out array<string, array<string>> $result
 	 */
-	private function copyFiles(string $src, string $dst, string $entry_name, array &$result): void
+	private function copyFiles(string $src, string $dst, string $entry_name, string $root, array &$result): void
 	{
 		$src = $this->rtrim(realpath($src) ?: '');
 
 		if (!$src) {
 			throw new RuntimeException(sprintf(
 				'Cannot install, bad source entry while trying to install %s', $entry_name
+			));
+		}
+
+		if (!str_starts_with($src . DIRECTORY_SEPARATOR, realpath($root) . DIRECTORY_SEPARATOR)) {
+			throw new RuntimeException(sprintf(
+				'Cannot install %s, source "%s" is outside the package', $entry_name, $src
 			));
 		}
 
@@ -650,6 +664,7 @@ class Processor implements PluginInterface, EventSubscriberInterface
 					$path,
 					$dst_dir . DIRECTORY_SEPARATOR . pathinfo($path, PATHINFO_BASENAME),
 					$entry_name,
+					$root,
 					$result
 				);
 			}
