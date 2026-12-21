@@ -1,0 +1,19 @@
+src/Processor.php
+  s_392df91e81258f::t_f85c7f4d950a75 553-558,563,576,580,590-595,667
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ec18b6b5406b5e1b174d24bb9dcfd895596a72bd",
+  "prompts": {},
+  "sessions": {
+    "s_392df91e81258f": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "92e4c93c-26d7-4ab1-9472-e4a1db874b33",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Austin Fishbaugh <austinfishbaugh@imarc.com>"
+    }
+  }
+}
