@@ -534,11 +534,12 @@ class Processor implements PluginInterface, EventSubscriberInterface
 
 		foreach ($packages as $package) {
 			$name = $package->getName();
-			$root = $this->rtrim($installer->getInstallPath($package));
 
 			if (!isset($map[$name])) {
 				continue;
 			}
+
+			$root = $this->rtrim($installer->getInstallPath($package) ?? '');
 
 			$this->interface->write(sprintf(
 				self::TAB . 'Copying files from %s',
