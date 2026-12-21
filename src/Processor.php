@@ -224,13 +224,7 @@ class Processor implements PluginInterface, EventSubscriberInterface
 			return;
 		}
 
-		foreach ($this->map as $path => $packages) {
-			$key = array_search($package->getName(), $packages);
-
-			if ($key !== FALSE) {
-				unset($this->map[$path][$key]);
-			}
-		}
+		$this->release([$package->getName()]);
 	}
 
 
@@ -246,15 +240,13 @@ class Processor implements PluginInterface, EventSubscriberInterface
 		$cur_package = $operation->getInitialPackage();
 		$new_package = $operation->getTargetPackage();
 
-		if (!$this->checkFrameworkSupport($cur_package)) {
-			$old_packages = array_keys($this->build($cur_package));
+		//
+		// Release every path the old version handled.  The new version claims the ones it still
+		// ships when it is copied, and write() removes whatever is left without an owner.
+		//
 
-			foreach ($this->map as $path => $cur_packages) {
-				$this->map[$path] = array_diff(
-					$cur_packages,
-					$old_packages
-				);
-			}
+		if ($this->checkFrameworkSupport($cur_package)) {
+			$this->release(array_keys($this->build($cur_package)));
 		}
 
 		if ($this->checkFrameworkSupport($new_package)) {
@@ -808,6 +800,21 @@ class Processor implements PluginInterface, EventSubscriberInterface
 	private function ltrim(string $path): string
 	{
 		return rtrim($path, '/\\' . DIRECTORY_SEPARATOR);
+	}
+
+
+	/**
+	 * Remove packages as owners of every path in the map
+	 *
+	 * @param array<string> $packages
+	 */
+	private function release(array $packages): void
+	{
+		foreach ($this->map as $path => $owners) {
+			if ($path != '__CHECKSUMS__') {
+				$this->map[$path] = array_values(array_diff($owners, $packages));
+			}
+		}
 	}
 
 
