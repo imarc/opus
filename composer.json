@@ -18,12 +18,17 @@
 	},
 	"require-dev": {
 		"phpstan/phpstan": "^1.0",
-		"phpunit/phpunit": "^8.0",
+		"phpunit/phpunit": "^9.6",
 		"composer/composer": "^2.0"
 	},
 	"autoload": {
 		"classmap": [
 			"src"
+		]
+	},
+	"autoload-dev": {
+		"classmap": [
+			"test/src"
 		]
 	},
 	"extra": {
