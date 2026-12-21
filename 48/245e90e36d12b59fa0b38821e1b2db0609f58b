@@ -1,0 +1,23 @@
+bin/analyze
+  s_392df91e81258f::t_c1640af267d15b 3-4
+bin/test
+  s_392df91e81258f::t_70bdeef510d091 3-4
+composer.json
+  s_392df91e81258f::t_47c69c100453aa 20
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "48245e90e36d12b59fa0b38821e1b2db0609f58b",
+  "prompts": {},
+  "sessions": {
+    "s_392df91e81258f": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "92e4c93c-26d7-4ab1-9472-e4a1db874b33",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Austin Fishbaugh <austinfishbaugh@imarc.com>"
+    }
+  }
+}
