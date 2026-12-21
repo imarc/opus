@@ -1,0 +1,19 @@
+README.md
+  s_392df91e81258f::t_3d19f4c8693522 42-54,249-256
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "dd5e80c4aeab16514f81ce1ce9d636e26224b1a3",
+  "prompts": {},
+  "sessions": {
+    "s_392df91e81258f": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "92e4c93c-26d7-4ab1-9472-e4a1db874b33",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Austin Fishbaugh <austinfishbaugh@imarc.com>"
+    }
+  }
+}
