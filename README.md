@@ -289,6 +289,19 @@ Packages in `vendor/` are already updated when `fail` stops Composer.  Run `comp
 
 Opus lists the customized files it overwrote or kept, and the files it removed, at the end of the run.
 
+### Checking a Project
+
+`composer opus:status` compares the project with the installed packages and changes nothing.  Add
+`--json` for output that scripts can read.  Each file has a `path` and a `package`.
+
+| State | Meaning | Exit status |
+| --- | --- | --- |
+| `outdated` | The package has a version that was never applied | 1 |
+| `unmapped` | A package ships the file, but `opus.map` does not list it | 1 |
+| `leftover` | No package ships the file anymore | 1 |
+| `customized` | You changed the file | 0 |
+| `missing` | You deleted the file | 0 |
+
 #### Medium Integrity (Default)
 
 Medium project integrity follows a few basic rules:

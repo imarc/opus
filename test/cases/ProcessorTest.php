@@ -342,6 +342,39 @@ final class ProcessorTest extends TestCase
 	}
 
 
+	public function testStatus(): void
+	{
+		$this->install(['config/a' => 'a1', 'config/b' => 'b1', 'config/c' => 'c1', 'config/d' => 'd1']);
+
+		$this->assertSame(0, $this->project->composer(['opus:status']));
+		$this->assertStringContainsString('All files match their packages', $this->project->output);
+
+		$this->project->write('config/a', 'mine');
+		unlink($this->project->path('config/b'));
+
+		$this->assertSame(0, $this->project->composer(['opus:status', '--json']));
+
+		$status = $this->project->json();
+
+		$this->assertSame([['path' => '/config/a', 'package' => 'test/a']], $status['customized']);
+		$this->assertSame([['path' => '/config/b', 'package' => 'test/a']], $status['missing']);
+
+		$this->project->package('a', '2.0', ['config/a' => 'a1', 'config/b' => 'b1', 'config/c' => 'c2', 'config/e' => 'e1'], ['config' => 'config']);
+		$this->composer(['update'], ['OPUS_DISABLED' => '1']);
+
+		$map = $this->project->read('opus.map');
+
+		$this->assertSame(1, $this->project->composer(['opus:status', '--json']));
+
+		$status = $this->project->json();
+
+		$this->assertSame('/config/c', $status['outdated'][0]['path']);
+		$this->assertSame('/config/d', $status['leftover'][0]['path']);
+		$this->assertSame('/config/e', $status['unmapped'][0]['path']);
+		$this->assertSame($map, $this->project->read('opus.map'));
+	}
+
+
 	public function testUninstallRemovesFiles(): void
 	{
 		$this->install(['config/a' => 'a1']);

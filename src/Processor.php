@@ -4,7 +4,9 @@ namespace Opus;
 use Composer\Composer;
 use Composer\IO\IOInterface;
 use Composer\Installer\PackageEvent;
+use Composer\Plugin\Capable;
 use Composer\Plugin\PluginInterface;
+use Composer\Plugin\Capability\CommandProvider as CommandProviderCapability;
 use Composer\DependencyResolver\Operation\InstallOperation;
 use Composer\DependencyResolver\Operation\UpdateOperation;
 use Composer\EventDispatcher\EventSubscriberInterface;
@@ -22,7 +24,7 @@ use RuntimeException;
  * @author Matthew J. Sahagian [mjs] <matt@imarc.net>
  * @license MIT (See the LICENSE file at the root of this distribution)
  */
-class Processor implements PluginInterface, EventSubscriberInterface
+class Processor implements PluginInterface, EventSubscriberInterface, Capable
 {
 	/**
 	 * @var string
@@ -203,6 +205,15 @@ class Processor implements PluginInterface, EventSubscriberInterface
 
 
 	/**
+	 * @return array<class-string, class-string>
+	 */
+	public function getCapabilities(): array
+	{
+		return [CommandProviderCapability::class => CommandProvider::class];
+	}
+
+
+	/**
 	 *
 	 */
 	public function deactivate(Composer $composer, IOInterface $io)
@@ -327,6 +338,19 @@ class Processor implements PluginInterface, EventSubscriberInterface
 
 		$this->active  = FALSE;
 		$this->changed = [];
+	}
+
+
+	/**
+	 * Compare the project files with the installed packages, without changing anything
+	 *
+	 * @return array<string, array<string, mixed>>
+	 */
+	public function status(): array
+	{
+		$this->load();
+
+		return $this->compare($this->createCatalog());
 	}
 
 
