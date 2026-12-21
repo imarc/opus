@@ -2,13 +2,12 @@
 namespace Opus;
 
 use Composer\Composer;
-use Composer\Script\Event;
 use Composer\IO\IOInterface;
 use Composer\Installer\PackageEvent;
+use Composer\Plugin\Capable;
 use Composer\Plugin\PluginInterface;
-use Composer\Package\PackageInterface;
+use Composer\Plugin\Capability\CommandProvider as CommandProviderCapability;
 use Composer\DependencyResolver\Operation\InstallOperation;
-use Composer\DependencyResolver\Operation\UninstallOperation;
 use Composer\DependencyResolver\Operation\UpdateOperation;
 use Composer\EventDispatcher\EventSubscriberInterface;
 
@@ -25,7 +24,7 @@ use RuntimeException;
  * @author Matthew J. Sahagian [mjs] <matt@imarc.net>
  * @license MIT (See the LICENSE file at the root of this distribution)
  */
-class Processor implements PluginInterface, EventSubscriberInterface
+class Processor implements PluginInterface, EventSubscriberInterface, Capable
 {
 	/**
 	 * @var string
@@ -38,16 +37,36 @@ class Processor implements PluginInterface, EventSubscriberInterface
 	const TAB  = '    ';
 
 	/**
-	 * A list of common directory separators, including the system designated one
-	 *
-	 * @var array<string>
+	 * How to resolve conflicts without asking, by the value of OPUS_CONFLICTS
 	 */
-	static private $separators = ['\\', '/', DIRECTORY_SEPARATOR];
+	const POLICIES = ['overwrite', 'keep', 'fail'];
+
+	/**
+	 * Whether this run installs or updates packages.  Other commands, such as dump-autoload, leave
+	 * the project alone.
+	 *
+	 * @var bool
+	 */
+	private $active = FALSE;
+
+	/**
+	 * Packages that were installed or updated in this run
+	 *
+	 * @var array<string, true>
+	 */
+	private $changed = [];
 
 	/**
 	 * @var Composer
 	 */
 	private $composer;
+
+	/**
+	 * How to resolve conflicts without asking, or NULL to ask
+	 *
+	 * @var string|null
+	 */
+	private $conflicts;
 
 	/**
 	 * @var RendererInterface
@@ -109,10 +128,20 @@ class Processor implements PluginInterface, EventSubscriberInterface
 	static public function getSubscribedEvents(): array
 	{
 		return [
-			'post-package-install'      => 'pkgInstall',
-			'post-package-uninstall'    => 'pkgUninstall',
-			'post-package-update'       => 'pkgUpdate',
-			'pre-autoload-dump'         => 'write',
+			'pre-install-cmd'        => 'start',
+			'pre-update-cmd'         => 'start',
+			'post-package-install'   => 'track',
+			'post-package-update'    => 'track',
+			'post-package-uninstall' => 'track',
+
+			//
+			// Copied classes have to be in place before Composer builds the class map.  The later
+			// events cover runs with --no-autoloader.
+			//
+
+			'pre-autoload-dump'      => 'apply',
+			'post-install-cmd'       => 'apply',
+			'post-update-cmd'        => 'apply',
 		];
 	}
 
@@ -157,12 +186,31 @@ class Processor implements PluginInterface, EventSubscriberInterface
 			$this->enabled = FALSE;
 		 }
 
-		if (file_exists($this->mapFile)) {
-			$this->map = json_decode(file_get_contents($this->mapFile) ?: '[]', TRUE);
-		} else {
-			$this->map = [];
+		$policy = getenv('OPUS_CONFLICTS');
+
+		if ($policy) {
+			if (!in_array($policy, self::POLICIES)) {
+				throw new RuntimeException(sprintf(
+					'Invalid OPUS_CONFLICTS "%s", use %s', $policy, implode(', ', self::POLICIES)
+				));
+			}
+
+			$this->conflicts = $policy;
+		}
+
+		if ($this->enabled) {
+			$this->load();
 		}
 	 }
+
+
+	/**
+	 * @return array<class-string, class-string>
+	 */
+	public function getCapabilities(): array
+	{
+		return [CommandProviderCapability::class => CommandProvider::class];
+	}
 
 
 	/**
@@ -188,496 +236,484 @@ class Processor implements PluginInterface, EventSubscriberInterface
 
 
 	/**
-	 *
+	 * Note that this run installs or updates packages
 	 */
-	public function pkgInstall(PackageEvent $event): void
+	public function start(): void
 	{
-		/**
-		 * @var InstallOperation
-		 */
-		$operation = $event->getOperation();
-		$package   = $operation->getPackage();
+		$this->active = TRUE;
+	}
 
-		if (!$this->checkFrameworkSupport($package)) {
+
+	/**
+	 * Remember which packages changed in this run
+	 */
+	public function track(PackageEvent $event): void
+	{
+		$operation    = $event->getOperation();
+		$this->active = TRUE;
+
+		if ($operation instanceof InstallOperation) {
+			$this->changed[$operation->getPackage()->getName()] = TRUE;
+		} elseif ($operation instanceof UpdateOperation) {
+			$this->changed[$operation->getTargetPackage()->getName()] = TRUE;
+		}
+	}
+
+
+	/**
+	 * Bring the project files in line with the installed packages
+	 *
+	 * This runs once, after every package operation.  It compares the installed packages with the map
+	 * instead of following single operations, so the order of operations does not matter, a package
+	 * can take over the files of one it replaces, and a run that was interrupted is completed by the
+	 * next one.
+	 */
+	public function apply(): void
+	{
+		if (!$this->enabled || !$this->active) {
 			return;
 		}
 
+		$catalog = $this->createCatalog();
+
+		if ($catalog->isMismatch(array_merge([], ...array_values(array_diff_key($this->map, ['__CHECKSUMS__' => TRUE]))))) {
+			throw new RuntimeException(sprintf(
+				'No installed package supports the framework "%s", but %s lists files of installed packages.  Check the project name or extra.opus.options.framework in composer.json',
+				$this->framework,
+				basename($this->mapFile)
+			));
+		}
+
+		$files   = $this->compare($catalog);
+		$actions = $this->decide($files);
+		$report  = ['Overwrote customized' => [], 'Kept customized' => [], 'Removed' => []];
+		$copied  = 0;
+
+		foreach ($files as $path => $file) {
+			$action = $actions[$path];
+
+			if ($action == 'copy' || $action == 'overwrite') {
+				$this->copy($file['source'], $path);
+				$copied++;
+			} elseif ($action == 'remove' && $file['current'] !== NULL) {
+				$this->remove($path);
+				$report['Removed'][] = $path;
+			}
+
+			if ($action == 'overwrite') {
+				$report['Overwrote customized'][] = $path;
+			} elseif ($action == 'keep') {
+				$report['Kept customized'][] = $path;
+			}
+
+			if ($file['state'] == 'leftover') {
+				unset($this->map['__CHECKSUMS__'][$path], $this->map[$path]);
+			} elseif ($action && $file['new'] !== $file['recorded']) {
+				$this->map['__CHECKSUMS__'][$path] = $file['new'];
+			}
+
+			if ($file['unclear'] && $action && $file['new'] !== $file['recorded']) {
+				$this->interface->writeError(sprintf(
+					'<warning>' . self::TAB . 'Unrelated packages ship different versions of %s, using %s</warning>',
+					$path,
+					$file['owner']
+				));
+			}
+		}
+
+		$this->updateOwners($catalog);
+		$this->save();
+
+		if ($copied) {
+			$this->interface->write(sprintf(self::TAB . 'Opus copied %d file(s)', $copied));
+		}
+
+		foreach (array_filter($report) as $title => $paths) {
+			$this->interface->write(self::TAB . $title . ' files:');
+
+			foreach ($paths as $path) {
+				$this->interface->write(self::TAB . '- ' . $path);
+			}
+		}
+
+		$this->active  = FALSE;
+		$this->changed = [];
+	}
+
+
+	/**
+	 * Compare the project files with the installed packages, without changing anything
+	 *
+	 * @return array<string, array<string, mixed>>
+	 */
+	public function status(): array
+	{
+		$this->load();
+
+		return $this->compare($this->createCatalog());
+	}
+
+
+	private function createCatalog(): Catalog
+	{
+		return new Catalog($this->composer, $this->framework, $this->externalMapping, $this->getRoot());
+	}
+
+
+	/**
+	 * Get the state of every file that is shipped by a package or listed in the map
+	 *
+	 * - current:    the recorded version, unmodified
+	 * - customized: the recorded version is current, but the file was modified
+	 * - missing:    the recorded version is current, but the file does not exist
+	 * - outdated:   the package has a version that is not recorded in the map
+	 * - unmapped:   a package ships the file, but the map does not list it
+	 * - leftover:   the map lists the file, but no package ships it
+	 *
+	 * @return array<string, array{state: string, owner: string|null, source: string, new: string|null, recorded: string, current: string|null, unclear: bool}>
+	 */
+	private function compare(Catalog $catalog): array
+	{
 		$result = [];
+		$files  = $catalog->getFiles();
+		$paths  = array_keys($files + array_diff_key($this->map, ['__CHECKSUMS__' => TRUE]));
 
-		$this->copy($package, $result);
-		$this->graph($result);
+		sort($paths);
+
+		foreach ($paths as $path) {
+			$local = $this->getRoot() . $path;
+
+			foreach ($this->map[$path] ?? [] as $owner) {
+				if ($catalog->isAbsent($owner)) {
+					continue 2;
+				}
+			}
+
+			//
+			// Files without a checksum are recorded as empty
+			//
+
+			$recorded = $this->map['__CHECKSUMS__'][$path] ?? md5('');
+			$current  = is_file($local) ? (md5_file($local) ?: '') : NULL;
+
+			if (!isset($files[$path])) {
+				if (!is_dir($local) && !isset($catalog->getDirectories()[$path])) {
+					$result[$path] = [
+						'state'    => 'leftover',
+						'owner'    => $this->map[$path][0] ?? NULL,
+						'source'   => '',
+						'new'      => NULL,
+						'recorded' => $recorded,
+						'current'  => $current,
+						'unclear'  => FALSE
+					];
+				}
+
+				continue;
+			}
+
+			$choice = $catalog->choose($path, $recorded, $this->changed);
+
+			if (!isset($this->map[$path])) {
+				$state = 'unmapped';
+			} elseif ($choice['checksum'] !== $recorded) {
+				$state = 'outdated';
+			} elseif ($current === NULL) {
+				$state = 'missing';
+			} elseif ($current !== $recorded) {
+				$state = 'customized';
+			} else {
+				$state = 'current';
+			}
+
+			$result[$path] = [
+				'state'    => $state,
+				'owner'    => $choice['owner'],
+				'source'   => $choice['source'],
+				'new'      => $choice['checksum'],
+				'recorded' => $recorded,
+				'current'  => $current,
+				'unclear'  => $choice['unclear']
+			];
+		}
+
+		return $result;
 	}
 
 
 	/**
+	 * Decide what to do with each file, and ask about conflicts
 	 *
+	 * Nothing is written before every decision is made, so stopping here leaves the project unchanged.
+	 *
+	 * @param array<string, array<string, mixed>> $files
+	 * @return array<string, string|null> One of copy, overwrite, keep, remove, record or NULL
 	 */
-	public function pkgUninstall(PackageEvent $event): void
+	private function decide(array $files): array
 	{
-		/**
-		 * @var UninstallOperation
-		 */
-		$operation = $event->getOperation();
-		$package   = $operation->getPackage();
+		$actions   = [];
+		$conflicts = [];
 
-		if (!$this->checkFrameworkSupport($package)) {
-			return;
+		foreach ($files as $path => $file) {
+			$action   = NULL;
+			$touched  = isset($this->changed[$file['owner']]);
+			$local    = $this->getRoot() . $path;
+			$modified = $file['current'] !== NULL && $file['current'] !== $file['recorded'];
+
+			if ($file['state'] == 'leftover') {
+				$action = $modified && $this->integrity != 'low' ? 'ask' : 'remove';
+
+			} elseif ($file['state'] == 'missing') {
+				$action = $touched ? 'copy' : NULL;
+
+			} elseif ($file['state'] == 'customized') {
+				if ($touched && $this->integrity != 'medium') {
+					$action = $this->integrity == 'low' ? 'overwrite' : 'ask';
+				}
+
+			} elseif ($file['state'] != 'current') {
+				if ($file['current'] === $file['new']) {
+					$action = 'record';
+				} elseif ($file['current'] === NULL || $this->isEquivalent($file['source'], $local)) {
+					$action = 'copy';
+				} elseif ($this->integrity == 'high') {
+					$action = 'ask';
+				} elseif (!$modified) {
+					$action = 'copy';
+				} else {
+					$action = $this->integrity == 'low' ? 'overwrite' : 'ask';
+				}
+			}
+
+			if ($action && $action != 'record') {
+				$this->checkWritable($path);
+			}
+
+			if ($action == 'ask') {
+				$conflicts[$path] = $file;
+			}
+
+			$actions[$path] = $action;
 		}
 
-		foreach ($this->map as $path => $packages) {
-			$key = array_search($package->getName(), $packages);
+		return array_replace($actions, $this->resolve($conflicts));
+	}
 
-			if ($key !== FALSE) {
-				unset($this->map[$path][$key]);
+
+	/**
+	 * Resolve conflicts by policy, or by asking
+	 *
+	 * @param array<string, array<string, mixed>> $conflicts
+	 * @return array<string, string> One of overwrite, remove or keep, keyed by path
+	 */
+	private function resolve(array $conflicts): array
+	{
+		$actions = [];
+		$all     = [];
+
+		if ($conflicts && $this->conflicts == 'fail') {
+			throw new RuntimeException(sprintf(
+				"Opus found conflicts and changed no project files:\n%s\nRun Composer again with OPUS_CONFLICTS=keep or OPUS_CONFLICTS=overwrite",
+				implode("\n", array_map(function (string $path): string {
+					return '- ' . $path;
+				}, array_keys($conflicts)))
+			));
+		}
+
+		if ($conflicts && !$this->conflicts && $this->interface->isInteractive()) {
+			$this->interface->write(PHP_EOL . self::TAB . 'The following conflicts were found:' . PHP_EOL);
+		}
+
+		foreach ($conflicts as $path => $file) {
+			$change = $file['state'] == 'leftover' ? 'remove' : 'overwrite';
+
+			if ($this->conflicts) {
+				$actions[$path] = $this->conflicts == 'keep' ? 'keep' : $change;
+			} elseif (!$this->interface->isInteractive()) {
+				$actions[$path] = $change == 'remove' ? 'keep' : $change;
+			} else {
+				$answer         = $all[$change] ?? $this->ask($path, $file, $change);
+				$actions[$path] = $answer[0] == 'k' ? 'keep' : $change;
+
+				if (strlen($answer) > 1) {
+					$all[$change] = $answer;
+				}
+			}
+		}
+
+		return $actions;
+	}
+
+
+	/**
+	 * Ask how to resolve a conflict
+	 *
+	 * @param array<string, mixed> $file
+	 * @param string $change What happens if the file is not kept, either overwrite or remove
+	 * @return string The first letter of the change or k, followed by a if it applies to all
+	 */
+	private function ask(string $path, array $file, string $change): string
+	{
+		$letter = $change[0];
+
+		if ($change == 'remove') {
+			$default = 'k';
+			$prompt  = sprintf(
+				'- %s (no longer shipped%s) [k=keep (default), r=remove, ka/ra=same for all]: ',
+				$path,
+				$file['owner'] ? ' by ' . $file['owner'] : ''
+			);
+		} else {
+			$default = 'o';
+			$prompt  = sprintf(
+				'- %s (%s) [o=overwrite (default), k=keep, d=diff, oa/ka=same for all]: ', $path, $file['owner']
+			);
+		}
+
+		while (TRUE) {
+			$answer = strtolower(trim((string) $this->interface->ask(self::TAB . $prompt, $default)));
+
+			if (in_array($answer, [$letter, 'k', $letter . 'a', 'ka'])) {
+				return $answer;
+			}
+
+			if ($answer == 'keep' || $answer == $change) {
+				return $answer[0];
+			}
+
+			if (in_array($answer, ['d', 'diff']) && $change == 'overwrite') {
+				$this->interface->write(PHP_EOL . $this->diff($file['source'], $this->getRoot() . $path) . PHP_EOL);
 			}
 		}
 	}
 
 
 	/**
-	 *
+	 * Copy a source file into the project
 	 */
-	public function pkgUpdate(PackageEvent $event): void
+	private function copy(string $source, string $path): void
 	{
-		/**
-		 * @var UpdateOperation
-		 */
-		$operation   = $event->getOperation();
-		$cur_package = $operation->getInitialPackage();
-		$new_package = $operation->getTargetPackage();
+		$missing   = [];
+		$directory = dirname($this->getRoot() . $path);
 
-		if (!$this->checkFrameworkSupport($cur_package)) {
-			$old_packages = array_keys($this->build($cur_package));
-
-			foreach ($this->map as $path => $cur_packages) {
-				$this->map[$path] = array_diff(
-					$cur_packages,
-					$old_packages
-				);
-			}
+		while (!is_dir($directory)) {
+			$missing[] = $directory;
+			$directory = dirname($directory);
 		}
 
-		if ($this->checkFrameworkSupport($new_package)) {
-			$result = [];
+		foreach (array_reverse($missing) as $directory) {
+			if (!mkdir($directory)) {
+				throw new RuntimeException(sprintf(
+					'Cannot install, failure while creating requisite directory "%s"', $directory
+				));
+			}
 
-			$this->copy($new_package, $result);
-			$this->graph($result);
+			$this->map[substr($directory, strlen($this->getRoot()))] = [];
+		}
+
+		if (!copy($source, $this->getRoot() . $path)) {
+			throw new RuntimeException(sprintf('Cannot install, failure while writing "%s"', $path));
 		}
 	}
 
 
 	/**
-	 * Write the map to the map file post cleanup
+	 * Remove a file from the project
 	 */
-	public function write(Event $event): void
+	private function remove(string $path): void
 	{
+		if (!@unlink($this->getRoot() . $path)) {
+			$this->interface->writeError(sprintf(
+				'<warning>' . self::TAB . 'Unable to remove unused file %s; remove manually</warning>', $path
+			));
+		}
+	}
+
+
+	/**
+	 * Check that a file can be written, and that nothing else is in its place
+	 */
+	private function checkWritable(string $path): void
+	{
+		$local = $this->getRoot() . $path;
+
+		if (is_dir($local)) {
+			throw new RuntimeException(sprintf('Cannot install file "%s", it is a directory', $path));
+		}
+
+		if (file_exists($local) && !is_writable($local)) {
+			throw new RuntimeException(sprintf('Cannot install, cannot write to file at "%s"', $local));
+		}
+
+		do {
+			$local = dirname($local);
+		} while (!file_exists($local));
+
+		if (!is_dir($local) || !is_writable($local)) {
+			throw new RuntimeException(sprintf(
+				'Cannot install, "%s" is not a writable directory', $local
+			));
+		}
+	}
+
+
+	/**
+	 * Check whether two files differ in whitespace only
+	 */
+	private function isEquivalent(string $a, string $b): bool
+	{
+		return preg_replace('/\s/', '', file_get_contents($a) ?: '') === preg_replace('/\s/', '', file_get_contents($b) ?: '');
+	}
+
+
+	/**
+	 * Update the owners in the map, and remove directories that Opus created and nothing uses
+	 */
+	private function updateOwners(Catalog $catalog): void
+	{
+		$shipped = $catalog->getFiles() + $catalog->getDirectories();
+		$below   = [];
+
+		foreach ($catalog->getFiles() as $path => $owners) {
+			for ($parent = $path; $parent !== ''; ) {
+				$parent         = substr($parent, 0, (int) strrpos($parent, '/'));
+				$below[$parent] = array_merge($below[$parent] ?? [], $owners);
+			}
+		}
+
 		krsort($this->map);
 
-		foreach ($this->map as $path => $packages) {
+		foreach (array_keys($shipped + $this->map) as $path) {
 			if ($path == '__CHECKSUMS__') {
 				continue;
 			}
 
-			if (count($packages)) {
-				//
-				// Sort Our Package Names
-				//
+			$local   = $this->getRoot() . $path;
+			$current = $this->map[$path] ?? [];
+			$owners  = $shipped[$path] ?? NULL;
 
-				sort($this->map[$path]);
-				continue;
+			//
+			// A directory that no package maps itself stays with the packages that use it
+			//
+
+			if ($owners === NULL) {
+				$owners = array_intersect($current, $below[$path] ?? []) ?: $below[$path] ?? [];
 			}
 
-			$installation_path = $this->ltrim($path);
-			$installation_path = getcwd() . DIRECTORY_SEPARATOR . $installation_path;
+			$owners = array_merge($owners, array_filter($current, [$catalog, 'isAbsent']));
 
-			if (is_dir($installation_path)) {
+			$this->map[$path] = array_values(array_unique($owners));
 
-				//
-				// Here's what to do with a directory
-				//
-
-				$children = array_merge(
-					glob($installation_path . DIRECTORY_SEPARATOR . '/*') ?: [],
-					glob($installation_path . DIRECTORY_SEPARATOR . '/.*') ?: []
-				);
-
-				//
-				// Children should be at least two (one entry for current dir and another)
-				// for parent dir.  Our install map is sorted by the length of the path
-				// so we should only be trying to remove directories which have already had
-				// other opus related/created children removed.
-				//
-
-				if (count($children) > 2) {
-					continue;
-				}
-
-				if (!@rmdir($installation_path)) {
-					switch ($this->integrity) {
-						case 'low':
-							break;
-
-						case 'medium':
-							$this->interface->write(sprintf(
-								self::TAB . 'Warning: unable to remove empty directory %s',
-								$path
-							));
-							break;
-
-						case 'high':
-							throw new RuntimeException(sprintf(
-								'Error removing empty directory %s',
-								$path
-							));
-					}
-				}
-
-			} else {
-
-				//
-				// Here's what to do with a file
-				//
-
-				if (!@unlink($installation_path)) {
-					switch ($this->integrity) {
-						case 'low':
-							break;
-
-						case 'medium':
-							$this->interface->write(sprintf(
-								self::TAB . 'Warning: unable to remove unused file %s; remove manually',
-								$path
-							));
-							break;
-
-						case 'high':
-							throw new RuntimeException(sprintf(
-								'Error removing unused file %s, restore file or check permissions and try again',
-								$path
-							));
-					}
-				}
+			if (!$owners && (!is_dir($local) || (count(scandir($local) ?: []) == 2 && @rmdir($local)))) {
+				unset($this->map[$path]);
 			}
-
-			unset($this->map[$path]);
-			unset($this->map['__CHECKSUMS__'][$path]);
-		}
-
-		//
-		// Sort our paths
-		//
-
-		if (isset($this->map['__CHECKSUMS__'])) {
-			ksort($this->map['__CHECKSUMS__']);
-		}
-
-		ksort($this->map);
-
-
-		file_put_contents($this->mapFile, json_encode($this->map));
-	}
-
-
-	/**
-	 * Checks whether or not our framework is supported by this opus package
-	 */
-	private function checkFrameworkSupport(PackageInterface $package): bool
-	{
-		$extra = $package->getExtra();
-
-		if (!isset($extra[self::NAME])) {
-			return FALSE;
-		}
-
-		if (!isset($extra[self::NAME][$this->framework])) {
-			return FALSE;
-		}
-
-		return $this->enabled;
-	}
-
-
-	/**
-	 * Attempts to create a directory and make sure it's writable while mapping
-	 * any created directories.
-	 *
-	 * @param string $directory The directory to try and create
-	 * @param string $entry_name The entry name to map under
-	 * @return void
-	 */
-	private function createDirectory(string $directory, ?string $entry_name = NULL)
-	{
-		$directory = str_replace(DIRECTORY_SEPARATOR, '/', $directory);
-		$directory = str_replace('\\', '/', $directory);
-		$directory = $this->rtrim($directory);
-
-		if (!file_exists($directory)) {
-			$this->createDirectory(
-				pathinfo($directory, PATHINFO_DIRNAME),
-				$entry_name
-			);
-
-			if (!mkdir($directory)) {
-				throw new RuntimeException(sprintf(
-					'Cannot install, failure while creating requisite directory "%s"',
-					$directory
-				));
-			}
-
-		} else {
-			if (!is_dir($directory)) {
-				throw new RuntimeException(sprintf(
-					'Cannot install, requisite path "%s" exists, but is not a directory',
-					$directory
-				));
-			}
-
-			if (!is_writable($directory)) {
-				throw new RuntimeException(sprintf(
-					'Cannot install, requisite directory "%s" is not writable',
-					$directory
-				));
-			}
-		}
-
-		if ($directory != getcwd()) {
-			$this->commit($directory, $entry_name);
 		}
 	}
 
 
-	/**
-	 * Builds a package map
-	 *
-	 * The package map is an array of packages to their installation sources and destinations.
-	 * This will resolve any globs for external integration packages.  An external integration
-	 * package *cannot* handle installation of a package it does not depend on, so it looks
-	 * through the requires to determine this.
-	 *
-	 * @return array<mixed>
-	 */
-	private function build(PackageInterface $package): array
+	private function getRoot(): string
 	{
-		$package_map  = [];
-		$requirements = $package->getRequires();
-		$extra        = $package->getExtra();
-		$mappings     = $extra[self::NAME][$this->framework] ?? [];
-
-		foreach ($mappings as $element => $value) {
-			if (is_array($value)) {
-
-				//
-				// Check for external mapping support
-				//
-
-				if ($element != $package->getName() && !$this->externalMapping) {
-					throw new RuntimeException(sprintf(
-						'Cannot perform external mapping for %s, disabled', $element
-					));
-				}
-
-				if (str_contains($element, '*')) {
-					$parts   = explode('*', $element);
-					$parts   = array_map(fn($v) => preg_quote($v, '#'), $parts);
-					$element = implode('(.*)', $parts);
-				}
-
-				foreach ($requirements as $link) {
-					if (preg_match('#' . $element . '#', $link->getTarget())) {
-						$package_map[$link->getTarget()] = $value;
-					}
-				}
-
-				$package_map[$element] = $value;
-
-			} elseif (is_string($value)) {
-
-				if (!isset($package_map[$package->getName()])) {
-					$package_map[$package->getName()] = [];
-				}
-
-				$package_map[$package->getName()][$element] = $value;
-
-			} else {
-				throw new RuntimeException (sprintf(
-					'Invalid element %s of type %s', $element, gettype($value)
-				));
-			}
-		}
-
-		return $package_map;
-	}
-
-
-	/**
-	 * Commit a destination to the map
-	 */
-	private function commit(string $dst, string $entry_name): void
-	{
-		$base_path = str_replace(DIRECTORY_SEPARATOR, '/', getcwd() ?: '');
-		$opus_path = str_replace($base_path, '', $dst);
-
-		if (!isset($this->map[$opus_path])) {
-			$this->map[$opus_path] = [];
-		}
-
-		if (!in_array($entry_name, $this->map[$opus_path])) {
-			$this->map[$opus_path][] = $entry_name;
-
-		} else {
-
-			//
-			// It's already mapped, what more do you want?
-			//
-
-		}
-	}
-
-
-	/**
-	 * Copies files over from a package map
-	 *
-	 * @param array<string, array<string>> $result
-	 * @param-out array<string, array<string>> $result
-	 */
-	private function copy(PackageInterface $package, array &$result = []): void
-	{
-		$map       = $this->build($package);
-		$manager   = $this->composer->getRepositoryManager();
-		$installer = $this->composer->getInstallationManager();
-		$packages  = $manager->getLocalRepository()->getPackages();
-
-		foreach ($packages as $package) {
-			$name = $package->getName();
-			$root = $this->rtrim($installer->getInstallPath($package));
-
-			if (!isset($map[$name])) {
-				continue;
-			}
-
-			$this->interface->write(sprintf(
-				self::TAB . 'Copying files from %s',
-				substr($root, strlen(getcwd() ?: ''))
-			));
-
-			foreach ($map[$name] as $a => $b) {
-				$a_path = $this->trim($a);
-				$b_path = $this->ltrim($b);
-				$result = array_replace_recursive(
-					$this->copyFiles(
-						$root . DIRECTORY_SEPARATOR . $a_path,
-						getcwd() . DIRECTORY_SEPARATOR . $b_path,
-						$name
-					),
-					$result
-				);
-			}
-		}
-	}
-
-	/**
-	 *  Actually copy files over
-	 *
-	 * @return array<string, array<string>>
-	 */
-	private function copyFiles(string $src, string $dst, string $entry_name): array
-	{
-		$src    = $this->rtrim(realpath($src) ?: '');
-		$result = [
-			'updates'   => [],
-			'conflicts' => [],
-		];
-
-		if (!$src) {
-			throw new RuntimeException(sprintf(
-				'Cannot install, bad source entry while trying to install %s', $entry_name
-			));
-		}
-
-		if (is_file($src)) {
-
-			//
-			// If target $b looks like a directory or is a directory, use it as our target dir
-			// and the original filename of our source as the file name
-			//
-
-			if ($dst[strlen($dst) - 1] == '/' || is_dir($dst)) {
-				$dst_dir   = $this->rtrim($dst);
-				$file_name = pathinfo($src, PATHINFO_BASENAME);
-
-			//
-			// Otherwise, use the directory of the destination as the target dir and the name
-			// of the destination as the filename
-			//
-
-			} else {
-				$dst_dir   = pathinfo($dst, PATHINFO_DIRNAME);
-				$file_name = pathinfo($dst, PATHINFO_BASENAME);
-			}
-
-			$this->createDirectory($dst_dir, $entry_name);
-
-			$dst = $dst_dir . DIRECTORY_SEPARATOR . $file_name;
-
-			if (file_exists($dst)) {
-				if (!is_writable($dst)) {
-					throw new RuntimeException(sprintf(
-						'Cannot install, cannot write to file at "%s"', $dst
-					));
-				}
-
-				$new_checksum = md5(preg_replace('/\s/', '', file_get_contents($src) ?: ''));
-				$cur_checksum = md5(preg_replace('/\s/', '', file_get_contents($dst) ?: ''));
-
-				if ($new_checksum !== $cur_checksum) {
-					$result['conflicts'][$src] = $dst;
-				}
-			}
-
-			if (!isset($result['conflicts'][$src])) {
-				copy($src, $dst);
-
-				$base_path = str_replace(DIRECTORY_SEPARATOR, '/', getcwd() ?: '');
-				$opus_path = str_replace($base_path, '', $dst);
-
-				$result['updates'][$opus_path] = md5(file_get_contents($dst) ?: '');
-			}
-
-			$this->commit($dst, $entry_name);
-
-		} elseif (is_dir($src)) {
-			if (is_file($dst)) {
-				throw new RuntimeException(sprintf(
-					'Cannot copy source "%s" (directory) to "%s" (file)', $src, $dst
-				));
-			}
-
-			$dst_dir = $this->rtrim($dst);
-
-			if (in_array($dst[strlen($dst) -1], self::$separators)) {
-				$dst_dir .= DIRECTORY_SEPARATOR . pathinfo($src, PATHINFO_BASENAME);
-			}
-
-			$this->createDirectory($dst_dir, $entry_name);
-
-			foreach (glob($src . DIRECTORY_SEPARATOR . '{,.}*[!.]', GLOB_BRACE) ?: [] as $path) {
-				$result = array_replace_recursive(
-					$this->copyFiles(
-						realpath($path) ?: '',
-						$dst_dir . DIRECTORY_SEPARATOR . pathinfo($path, PATHINFO_BASENAME),
-						$entry_name
-					),
-					$result
-				);
-			}
-
-		} else {
-			throw new RuntimeException(sprintf(
-				'Cannot copy source "%s", not readable or not a normal file or directory', $src
-			));
-		}
-
-		return $result;
+		return dirname($this->mapFile);
 	}
 
 
@@ -701,135 +737,45 @@ class Processor implements PluginInterface, EventSubscriberInterface
 
 
 	/**
-	 * Fix any conflicts depending on integrity, and store checksums
-	 *
-	 * @param array<string, array<string>> $result
+	 * Load the map from the map file
 	 */
-	private function graph(array &$result): bool
+	private function load(): void
 	{
-		if (isset($this->map['__CHECKSUMS__'])) {
-			$checksums = $this->map['__CHECKSUMS__'];
-		} else {
-			$checksums = [];
+		if (!file_exists($this->mapFile)) {
+			return;
 		}
 
-		foreach ($result['conflicts'] ?? [] as $a => $b) {
-			$base_path     = str_replace(DIRECTORY_SEPARATOR, '/', getcwd() ?: '');
-			$opus_path     = str_replace($base_path, '', $b);
-			$cur_checksum  = md5(@file_get_contents($b) ?: '');
-			$new_checksum  = md5(@file_get_contents($a) ?: '');
-			$old_checksum  = $checksums[$opus_path] ?? md5('');
+		$map = json_decode(file_get_contents($this->mapFile) ?: '', TRUE);
 
-			switch ($this->integrity) {
-				case 'low':
-					copy($a, $b);
-					break;
+		if (!is_array($map)) {
+			throw new RuntimeException(sprintf('Broken map file at %s', $this->mapFile));
+		}
 
-				case 'medium':
-					if ($new_checksum == $old_checksum) {
+		$this->map = $map;
+	}
 
-						//
-						// A conflict is only raised if the destinaton differs from the source.
-						// However, if we "keep" a file on a previous conflict, the map will be
-						// updated with the new checksum even though the file is not copied.  By
-						// checking if the new checksum is equal to the old, we can determine if
-						// the file has actually changed in the package.  If it has not, we
-						// don't need to do anything.
-						//
 
-						break;
+	/**
+	 * Sort the map and save it to the map file
+	 */
+	private function save(): void
+	{
+		if (!$this->map && !file_exists($this->mapFile)) {
+			return;
+		}
 
-					} elseif ($old_checksum == $cur_checksum) {
-
-						//
-						// If we didn't pass the previous condition, then it means that the file
-						// in the package has changed since the previous copy or keep.  So now
-						// we want to see if the old checksum is equivalent to the current file.
-						// This would imply we have not changed it.  If we have no customizations
-						// then we can  safely copy the file and update the checksum in the map.
-						//
-
-						copy($a, $b);
-						$result['updates'][$opus_path] = $new_checksum;
-						break;
-
-					} else {
-
-						//
-						// Lastly, if our new checksum is not the same as our old one and our
-						// old one is not our current one, we want to give the user the option
-						// to resolve this as if it were 'high' integrity.
-						//
-
-					}
-
-				case 'high':
-					$answer = NULL;
-					$this->interface->write(
-						PHP_EOL . self::TAB . 'The following conflicts were found:' . PHP_EOL
-					);
-
-					while (!$answer) {
-						$answer = $this->interface->ask(sprintf(
-							self::TAB . '- %s [o=overwrite (default), k=keep, d=diff]: ',
-							$opus_path
-						), 'o');
-
-						switch(strtolower($answer[0])) {
-							case 'o':
-								copy($a, $b);
-								$result['updates'][$opus_path] = $new_checksum;
-								break;
-
-							case 'k':
-								$result['updates'][$opus_path] = $new_checksum;
-								break;
-
-							case 'd':
-								$this->interface->write(PHP_EOL . $this->diff($a, $b) . PHP_EOL);
-							default:
-								$answer = NULL;
-								break;
-						}
-					}
-
-					break;
+		foreach ($this->map as $path => $packages) {
+			if ($path == '__CHECKSUMS__') {
+				ksort($this->map[$path]);
+			} else {
+				sort($this->map[$path]);
 			}
 		}
 
-		foreach ($result['updates'] ?? [] as $opus_path => $checksum) {
-			$checksums[$opus_path] = $checksum;
+		ksort($this->map);
+
+		if (file_put_contents($this->mapFile, json_encode($this->map)) === FALSE) {
+			throw new RuntimeException(sprintf('Cannot write map file at %s', $this->mapFile));
 		}
-
-		$this->map['__CHECKSUMS__'] = $checksums;
-
-		return TRUE;
-	}
-
-
-	/**
-	 * Left trim all directory separators
-	 */
-	private function ltrim(string $path): string
-	{
-		return rtrim($path, '/\\' . DIRECTORY_SEPARATOR);
-	}
-
-
-	/**
-	 * Right trim all directory separators
-	 */
-	private function rtrim(string $path): string
-	{
-		return rtrim($path, '/\\' . DIRECTORY_SEPARATOR);
-	}
-
-
-	/**
-	 * Trim all directory separators
-	 */
-	private function trim(string $path): string
-	{
-		return trim($path, '/\\' . DIRECTORY_SEPARATOR);
 	}
 }

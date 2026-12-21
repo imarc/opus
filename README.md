@@ -39,6 +39,20 @@ to `true`:
 }
 ```
 
+## Upgrading to 2.1
+
+Update `imarc/opus` on its own, before you update or replace the packages it installs:
+
+```sh
+composer update imarc/opus --with-dependencies
+```
+
+If other packages change in the same run, 1.x may still handle part of it and overwrite customized
+files.
+
+Opus 2.0 left files behind when an update stopped shipping them.  The first run with 2.1 deletes
+those files, unless you customized them.
+
 ## Specifying Installation Map in Packages
 
 Packages can support you framework by creating an installation map which is keyed by the project
@@ -233,15 +247,69 @@ or `low`:
 }
 ```
 
+Opus applies changes once, after every package operation has finished.  A package that `replace`s
+another one takes over its files, including your changes.
+
+Set the `OPUS_DISABLED` environment variable to run Composer without Opus touching your project
+files or `opus.map`.  The next `composer install` or `composer update` with Opus applies what was
+skipped.  Opus also does not run with Composer's `--no-scripts` option.
+
+### Files Shipped by Several Packages
+
+When several packages ship the same file, the package that depends on the others supplies it.  An
+update of a dependency does not replace the file, and if the dependent package stops shipping it, the
+dependency's version returns.
+
+If the packages do not depend on each other, the current version stays until its own package changes
+it.  Opus warns when it has to choose.
+
+### Files No Longer Shipped
+
+When no installed package ships a file anymore, Opus deletes the copied file and its map entry.  If
+you customized the file, Opus asks first.  Without interaction it keeps the file, which then belongs
+to your project.
+
+### Resolving Conflicts
+
+A conflict is a customized file whose package has a new version, or no longer ships it.  Opus asks
+about each one before it changes any file.  Answer `ka` or `oa` to keep or overwrite all remaining
+files.
+
+Set `OPUS_CONFLICTS` to resolve conflicts without questions, for example in scripts:
+
+| Value | New version of a customized file | Customized file no longer shipped |
+| --- | --- | --- |
+| `overwrite` | Overwrite | Delete |
+| `keep` | Keep | Keep |
+| `fail` | Stop before changing any project file | Stop before changing any project file |
+| not set, with `--no-interaction` | Overwrite | Keep |
+
+Packages in `vendor/` are already updated when `fail` stops Composer.  Run `composer install` with
+`OPUS_CONFLICTS=keep` or `OPUS_CONFLICTS=overwrite` to finish.
+
+Opus lists the customized files it overwrote or kept, and the files it removed, at the end of the run.
+
+### Checking a Project
+
+`composer opus:status` compares the project with the installed packages and changes nothing.  Add
+`--json` for output that scripts can read.  Each file has a `path` and a `package`.
+
+| State | Meaning | Exit status |
+| --- | --- | --- |
+| `outdated` | The package has a version that was never applied | 1 |
+| `unmapped` | A package ships the file, but `opus.map` does not list it | 1 |
+| `leftover` | No package ships the file anymore | 1 |
+| `customized` | You changed the file | 0 |
+| `missing` | You deleted the file | 0 |
+
 #### Medium Integrity (Default)
 
 Medium project integrity follows a few basic rules:
 
 - If no file already exists, the new file is copied and its checksum is stored in the map.
-- If no non-whitespace differences exist between the existing file and copying file, the new file
-  is copied and the new file checksum is stored in the map.
-- If differences do exist, the new file checksum is compared to the old checksum to determine
-  if it has changed in the package itself, if not, no action is taken.
+- If the file has not changed in the package since the checksum was stored, no action is taken.
+- If only whitespace differs between the existing file and the new file, the new file is copied and
+  its checksum is stored in the map.
 - If it has changed, the checksum in the map is compared to the checksum of the current file to
   see if it has changed on disk, if not, the new file is copied and the checksum is updated.
 - If the checksum is different (indicating the developer edited the file), the user is presented

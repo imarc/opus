@@ -1,3 +1,4 @@
 <?php
 
-passthru(sprintf('%s vendor/bin/phpstan -l7 analyse src/', PHP_BINARY));
+passthru(sprintf('%s vendor/bin/phpstan -l7 analyse src/', PHP_BINARY), $status);
+exit($status);
